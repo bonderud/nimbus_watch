@@ -1,0 +1,273 @@
+# Quick Reference Card - Web Search Application
+
+## 🎯 Project Overview
+
+**Purpose:** Modular web search platform with conversational AI + shopping-style filters
+**Use Cases:** Jobs, Events, Reviews, Housing (extensible)
+**UX Pattern:** Chat interface → Dynamic filters → Results with analytics
+
+---
+
+## 📦 Core Types
+
+```typescript
+// Filter Schema (defines what filters exist for a use case)
+interface FilterSchema {
+  useCaseId: string;
+  useCaseName: string;
+  icon: string;
+  filters: FilterDefinition[];
+  dataSources: DataSourceConfig[];
+}
+
+// Filter Definition (single filter configuration)
+interface FilterDefinition {
+  id: string;
+  label: string;
+  type: FilterType;
+  category: 'basic' | 'advanced' | 'sources';
+  config: FilterTypeConfig;
+  semanticDescription:  string;  // For AI understanding
+  synonyms: string[];           // For natural language matching
+}
+
+// Filter Types
+type FilterType = 
+  | 'text' | 'number_range' | 'date_range' 
+  | 'single_select' | 'multi_select' | 'location'
+  | 'tags' | 'boolean' | 'nested';
+
+// Active Filter State
+interface ActiveFilters {
+  useCaseId: string;
+  values: Record<string, any>;
+}
+
+// Agent Actions
+type AgentAction =
+  | { type: 'set_use_case'; payload: { useCaseId: string } }
+  | { type: 'update_filter'; payload: { filterId: string; value: any } }
+  | { type: 'execute_search'; payload: {} }
+  | { type: 'save_search'; payload: { name: string } };
+
+// Search Result
+interface SearchResult {
+  id: string;
+  source: string;
+  normalizedData: Record<string, any>;
+  freshnessScore: number;
+  relevanceScore: number;
+}
+```
+
+---
+
+## 🏗️ Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                      FRONTEND                            │
+│  React + TypeScript + Tailwind + shadcn/ui              │
+│  ┌─────────┐  ┌─────────────┐  ┌──────────────────┐    │
+│  │  Chat   │  │   Filter    │  │   Results +      │    │
+│  │  Panel  │  │   Panel     │  │   Analytics      │    │
+│  └────┬────┘  └──────┬──────┘  └────────┬─────────┘    │
+│       └──────────────┼──────────────────┘              │
+│                      ▼                                  │
+│              ┌───────────────┐                         │
+│              │ Zustand Store │                         │
+│              └───────┬───────┘                         │
+└──────────────────────┼──────────────────────────────────┘
+                       │ API
+┌──────────────────────┼──────────────────────────────────┐
+│                    BACKEND                               │
+│  ┌───────────────────┼───────────────────────────────┐  │
+│  │            Agent Orchestrator                      │  │
+│  │  Intent → Filter Extraction → Response Generation  │  │
+│  └───────────────────┬───────────────────────────────┘  │
+│  ┌───────────────────┼───────────────────────────────┐  │
+│  │           Search Orchestrator                      │  │
+│  │  Query → Scrape → Normalize → Dedupe → Rank       │  │
+│  └───────────────────┬───────────────────────────────┘  │
+│  ┌───────────────────┼───────────────────────────────┐  │
+│  │           Analytics Engine                         │  │
+│  │  Aggregate → Analyze → Generate Insights          │  │
+│  └───────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 🔧 Tech Stack
+
+| Layer      | Technology                          |
+|------------|-------------------------------------|
+| Frontend   | React 18, TypeScript, Tailwind, shadcn/ui |
+| State      | Zustand                             |
+| Charts     | Recharts                            |
+| Backend    | Node.js, TypeScript, Express/tRPC   |
+| Database   | PostgreSQL + Prisma                 |
+| Cache      | Redis                               |
+| Queue      | BullMQ                              |
+| Scraping   | Playwright, Cheerio                 |
+| LLM        | OpenAI GPT-4 / Claude / Ollama      |
+
+---
+
+## 📁 File Structure
+
+```
+packages/
+├── shared/
+│   └── src/
+│       ├── types/          # Shared TypeScript types
+│       └── schemas/        # Filter schemas per use case
+├── frontend/
+│   └── src/
+│       ├── components/
+│       │   ├── chat/       # Chat interface components
+│       │   ├── filters/    # Dynamic filter components
+│       │   ├── results/    # Result display components
+│       │   └── analytics/  # Charts and visualizations
+│       ├── stores/         # Zustand state stores
+│       └── hooks/          # Custom React hooks
+└── backend/
+    └── src/
+        ├── agent/          # LLM agent system
+        ├── search/         # Search orchestration
+        ├── scrapers/       # Data source adapters
+        └── analytics/      # Statistics engine
+```
+
+---
+
+## 🎨 Use Case Summary
+
+| Use Case | Key Filters | Key Analytics |
+|----------|-------------|---------------|
+| **Jobs** | Keywords, Location, Salary, Remote, Skills, Company Size | Salary distribution, Skills demand, Competition heatmap |
+| **Events** | Category, Date, Location, Price, Time of Day | Calendar heatmap, Category breakdown, Hidden gems |
+| **Reviews** | Category, Location, Rating, Price Level, Cuisine | Rating distribution, Aspect radar, Recent quality |
+| **Housing** | Type, Location, Price, Beds/Baths, Amenities | Price/sqft map, Market temperature, Days on market |
+
+---
+
+## 🤖 Agent Prompt Flow
+
+```
+User Message
+    │
+    ▼
+┌─────────────────────┐
+│ 1. Intent Classify  │ → SET_USE_CASE, UPDATE_FILTERS, EXECUTE_SEARCH, etc.
+└─────────────────────┘
+    │
+    ▼
+┌─────────────────────┐
+│ 2. Filter Extract   │ → Map natural language to filter schema
+└─────────────────────┘
+    │
+    ▼
+┌─────────────────────┐
+│ 3. Validate & Apply │ → Type check, sanitize, apply to state
+└─────────────────────┘
+    │
+    ▼
+┌─────────────────────┐
+│ 4. Generate Response│ → Natural language confirmation + suggestions
+└─────────────────────┘
+```
+
+---
+
+## 📊 Key Analytics by Use Case
+
+### Jobs
+- Salary distribution histogram with percentiles
+- Skills demand bar chart
+- Competition scatter (salary vs applicants)
+- Posting velocity timeline
+
+### Events  
+- Calendar heatmap by event count
+- Category pie chart
+- Price vs value scatter
+- Time of day distribution
+
+### Reviews
+- Rating distribution
+- Price vs rating quadrant
+- Aspect radar (food, service, ambiance)
+- Recent quality trend
+
+### Housing
+- Price distribution with market median
+- Price per sqft by neighborhood map
+- Market temperature gauge
+- Days on market distribution
+
+---
+
+## 🔑 Key Patterns
+
+### Filter Value Types
+```typescript
+text: string
+number_range: { min?:  number; max?: number }
+date_range: { from?: string; to?: string; preset?: string }
+single_select:  string
+multi_select: string[]
+location: { lat?: number; lng?: number; name?: string; radius:  number }
+tags: string[]
+boolean: boolean
+```
+
+### Agent Actions
+```typescript
+// Set use case
+{ type: 'set_use_case', payload: { useCaseId: 'jobs' } }
+
+// Update filter
+{ type: 'update_filter', payload: { filterId:  'salary', value: { min: 100000 } } }
+
+// Execute search
+{ type: 'execute_search', payload: {} }
+```
+
+---
+
+## 🚀 Quick Commands for AI Assistant
+
+**Start project:**
+```
+"Set up the TypeScript monorepo with packages for shared, frontend, and backend"
+```
+
+**Build filter system:**
+```
+"Implement the DynamicFilterRenderer component that renders filters from schema"
+```
+
+**Build agent:**
+```
+"Create the AgentOrchestrator with intent classification and filter extraction"
+```
+
+**Add analytics:**
+```
+"Implement the AnalyticsEngine with job-specific statistics and charts"
+```
+
+---
+
+## 📝 Session Notes
+
+**Current Phase:** ________________
+
+**Last Completed:** ________________
+
+**Working On:** ________________
+
+**Next Up:** ________________
+
+**Blockers:** ________________

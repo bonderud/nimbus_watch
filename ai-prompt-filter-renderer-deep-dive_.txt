@@ -1,0 +1,912 @@
+## Dynamic Filter Renderer Architecture
+
+### Core Renderer Component
+
+```typescript
+// src/components/filters/DynamicFilterRenderer.tsx
+
+import React from 'react';
+import { FilterDefinition, FilterType, ActiveFilters } from '@/types/filters';
+
+// Registry of filter type components
+const FILTER_COMPONENTS:  Record<FilterType, React.ComponentType<FilterComponentProps>> = {
+  text: TextFilter,
+  number_range: NumberRangeFilter,
+  date_range: DateRangeFilter,
+  single_select: SingleSelectFilter,
+  multi_select: MultiSelectFilter,
+  location:  LocationFilter,
+  tags: TagsFilter,
+  boolean: BooleanFilter,
+  nested: NestedFilter,
+};
+
+interface FilterComponentProps<T = any> {
+  definition: FilterDefinition;
+  value: T;
+  onChange: (value: T) => void;
+  onClear: () => void;
+  disabled?: boolean;
+  error?: string;
+}
+
+interface DynamicFilterRendererProps {
+  schema: FilterSchema;
+  values: ActiveFilters['values'];
+  onChange: (filterId: string, value: any) => void;
+  onClear: (filterId: string) => void;
+  onClearAll: () => void;
+  expandedSections: Record<string, boolean>;
+  onToggleSection: (section: string) => void;
+}
+
+export function DynamicFilterRenderer({
+  schema,
+  values,
+  onChange,
+  onClear,
+  onClearAll,
+  expandedSections,
+  onToggleSection,
+}: DynamicFilterRendererProps) {
+  // Group filters by category
+  const filtersByCategory = React.useMemo(() => {
+    return schema.filters.reduce((acc, filter) => {
+      const category = filter.category || 'basic';
+      if (!acc[category]) acc[category] = [];
+      acc[category].push(filter);
+      return acc;
+    }, {} as Record<string, FilterDefinition[]>);
+  }, [schema.filters]);
+
+  const activeFilterCount = Object.values(values).filter(v => 
+    v !== undefined && v !== null && v !== '' && 
+    !(Array.isArray(v) && v.length === 0)
+  ).length;
+
+  return (
+    <div className="filter-panel">
+      {/* Header */}
+      <div className="filter-panel-header">
+        <div className="flex items-center gap-2">
+          <span className="text-xl">{schema.icon}</span>
+          <h2 className="font-semibold">{schema. useCaseName}</h2>
+        </div>
+        {activeFilterCount > 0 && (
+          <button 
+            onClick={onClearAll}
+            className="text-sm text-gray-500 hover:text-red-500"
+          >
+            Clear all ({activeFilterCount})
+          </button>
+        )}
+      </div>
+
+      {/* Filter Sections */}
+      {Object.entries(filtersByCategory).map(([category, filters]) => (
+        <FilterSection
+          key={category}
+          category={category}
+          filters={filters}
+          values={values}
+          onChange={onChange}
+          onClear={onClear}
+          isExpanded={expandedSections[category] ??  category === 'basic'}
+          onToggle={() => onToggleSection(category)}
+        />
+      ))}
+    </div>
+  );
+}
+
+// Filter Section Component
+interface FilterSectionProps {
+  category: string;
+  filters: FilterDefinition[];
+  values: Record<string, any>;
+  onChange: (filterId: string, value: any) => void;
+  onClear: (filterId:  string) => void;
+  isExpanded: boolean;
+  onToggle: () => void;
+}
+
+const CATEGORY_LABELS:  Record<string, { label: string; icon: string }> = {
+  basic:  { label: 'Basic Filters', icon: '🎯' },
+  advanced:  { label: 'Advanced Filters', icon: '⚙️' },
+  sources: { label: 'Data Sources', icon: '📡' },
+  analytics: { label: 'Analytics & Insights', icon: '📊' },
+};
+
+function FilterSection({
+  category,
+  filters,
+  values,
+  onChange,
+  onClear,
+  isExpanded,
+  onToggle,
+}: FilterSectionProps) {
+  const categoryInfo = CATEGORY_LABELS[category] || { label: category, icon:  '📋' };
+  const activeInSection = filters.filter(f => values[f.id] !== undefined).length;
+
+  return (
+    <div className="filter-section">
+      <button
+        onClick={onToggle}
+        className="filter-section-header"
+      >
+        <div className="flex items-center gap-2">
+          <span>{categoryInfo.icon}</span>
+          <span className="font-medium">{categoryInfo.label}</span>
+          {activeInSection > 0 && (
+            <span className="badge">{activeInSection} active</span>
+          )}
+        </div>
+        <ChevronIcon direction={isExpanded ? 'up' : 'down'} />
+      </button>
+
+      {isExpanded && (
+        <div className="filter-section-content">
+          {filters.map((filter) => (
+            <DynamicFilterField
+              key={filter.id}
+              definition={filter}
+              value={values[filter.id]}
+              onChange={(value) => onChange(filter.id, value)}
+              onClear={() => onClear(filter.id)}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Individual Filter Field Renderer
+function DynamicFilterField({
+  definition,
+  value,
+  onChange,
+  onClear,
+}: FilterComponentProps) {
+  const FilterComponent = FILTER_COMPONENTS[definition.type];
+
+  if (!FilterComponent) {
+    console.warn(`Unknown filter type: ${definition.type}`);
+    return null;
+  }
+
+  const hasValue = value !== undefined && value !== null && value !== '' &&
+    !(Array.isArray(value) && value.length === 0);
+
+  return (
+    <div className="filter-field">
+      <div className="filter-field-header">
+        <label className="filter-label">
+          {definition.label}
+          {definition.required && <span className="text-red-500">*</span>}
+        </label>
+        {hasValue && (
+          <button
+            onClick={onClear}
+            className="text-xs text-gray-400 hover:text-gray-600"
+          >
+            Clear
+          </button>
+        )}
+      </div>
+      
+      {definition.helpText && (
+        <p className="filter-help-text">{definition.helpText}</p>
+      )}
+
+      <FilterComponent
+        definition={definition}
+        value={value}
+        onChange={onChange}
+        onClear={onClear}
+      />
+    </div>
+  );
+}
+```
+
+### Individual Filter Type Components
+
+```typescript
+// src/components/filters/types/NumberRangeFilter.tsx
+
+interface NumberRangeValue {
+  min?:  number;
+  max?: number;
+  includeUnlisted?: boolean;
+}
+
+export function NumberRangeFilter({
+  definition,
+  value,
+  onChange,
+}:  FilterComponentProps<NumberRangeValue>) {
+  const config = definition.config;
+  const currentValue = value || { min: undefined, max: undefined };
+
+  return (
+    <div className="number-range-filter">
+      {/* Presets */}
+      {config. presets && (
+        <div className="presets-row">
+          {config.presets.map((preset) => (
+            <button
+              key={preset.label}
+              onClick={() => onChange({ 
+                min: preset.value[0], 
+                max: preset.value[1],
+                includeUnlisted:  currentValue.includeUnlisted 
+              })}
+              className={cn(
+                "preset-button",
+                currentValue.min === preset.value[0] && 
+                currentValue.max === preset.value[1] && "active"
+              )}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Manual inputs */}
+      <div className="range-inputs">
+        <div className="range-input-group">
+          <label>Min</label>
+          <input
+            type="number"
+            value={currentValue.min ??  ''}
+            onChange={(e) => onChange({
+              ... currentValue,
+              min: e.target.value ? Number(e.target.value) : undefined
+            })}
+            min={config.min}
+            max={config.max}
+            step={config.step}
+            placeholder={`${config.min ??  'Any'}`}
+          />
+        </div>
+        <span className="range-separator">to</span>
+        <div className="range-input-group">
+          <label>Max</label>
+          <input
+            type="number"
+            value={currentValue.max ?? ''}
+            onChange={(e) => onChange({
+              ...currentValue,
+              max: e.target.value ? Number(e.target.value) : undefined
+            })}
+            min={config.min}
+            max={config.max}
+            step={config.step}
+            placeholder={`${config.max ?? 'Any'}`}
+          />
+        </div>
+      </div>
+
+      {/* Unit label */}
+      {config.unit && (
+        <span className="unit-label">{config.unit}</span>
+      )}
+
+      {/* Dual-thumb slider for visual selection */}
+      <DualRangeSlider
+        min={config.min ??  0}
+        max={config.max ?? 100}
+        step={config.step ??  1}
+        values={[currentValue.min ?? config.min ??  0, currentValue.max ??  config.max ?? 100]}
+        onChange={([min, max]) => onChange({ ...currentValue, min, max })}
+      />
+
+      {/* Include unlisted option (for things like salary) */}
+      {definition.id === 'salary' && (
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={currentValue.includeUnlisted ??  true}
+            onChange={(e) => onChange({
+              ...currentValue,
+              includeUnlisted:  e.target.checked
+            })}
+          />
+          Include listings without {definition.label. toLowerCase()} specified
+        </label>
+      )}
+    </div>
+  );
+}
+
+// src/components/filters/types/LocationFilter.tsx
+
+interface LocationValue {
+  lat?: number;
+  lng?: number;
+  name?: string;
+  radius:  number;
+  includeRemote?: boolean;
+}
+
+export function LocationFilter({
+  definition,
+  value,
+  onChange,
+}: FilterComponentProps<LocationValue>) {
+  const config = definition. config;
+  const [searchQuery, setSearchQuery] = React.useState('');
+  const [suggestions, setSuggestions] = React.useState<LocationSuggestion[]>([]);
+  const [isSearching, setIsSearching] = React.useState(false);
+
+  const currentValue = value || { radius: config.defaultRadius ??  25 };
+
+  // Geocoding search with debounce
+  const searchLocations = React.useMemo(
+    () => debounce(async (query: string) => {
+      if (query.length < 2) {
+        setSuggestions([]);
+        return;
+      }
+      setIsSearching(true);
+      try {
+        const results = await geocodeSearch(query);
+        setSuggestions(results);
+      } finally {
+        setIsSearching(false);
+      }
+    }, 300),
+    []
+  );
+
+  const handleSelectLocation = (location: LocationSuggestion) => {
+    onChange({
+      ...currentValue,
+      lat: location.lat,
+      lng: location.lng,
+      name: location.name,
+    });
+    setSearchQuery(location.name);
+    setSuggestions([]);
+  };
+
+  const handleUseCurrentLocation = async () => {
+    if (!navigator.geolocation) return;
+    
+    navigator.geolocation.getCurrentPosition(async (position) => {
+      const { latitude, longitude } = position. coords;
+      const name = await reverseGeocode(latitude, longitude);
+      onChange({
+        ...currentValue,
+        lat: latitude,
+        lng: longitude,
+        name:  name || 'Current Location',
+      });
+      setSearchQuery(name || 'Current Location');
+    });
+  };
+
+  return (
+    <div className="location-filter">
+      {/* Location search input */}
+      <div className="location-search">
+        <div className="search-input-wrapper">
+          <MapPinIcon className="search-icon" />
+          <input
+            type="text"
+            value={searchQuery || currentValue.name || ''}
+            onChange={(e) => {
+              setSearchQuery(e. target.value);
+              searchLocations(e.target.value);
+            }}
+            placeholder="Enter city, state, or zip code"
+            className="location-input"
+          />
+          {isSearching && <Spinner className="search-spinner" />}
+        </div>
+
+        {/* Suggestions dropdown */}
+        {suggestions.length > 0 && (
+          <ul className="location-suggestions">
+            {suggestions. map((suggestion, i) => (
+              <li
+                key={i}
+                onClick={() => handleSelectLocation(suggestion)}
+                className="suggestion-item"
+              >
+                <MapPinIcon />
+                <span>{suggestion.name}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {/* Use current location button */}
+      <button
+        onClick={handleUseCurrentLocation}
+        className="current-location-btn"
+      >
+        <CrosshairIcon />
+        Use my current location
+      </button>
+
+      {/* Radius selector */}
+      {currentValue.lat && (
+        <div className="radius-selector">
+          <label>Search Radius</label>
+          <div className="radius-options">
+            {(config.radiusOptions ??  [5, 10, 25, 50, 100]).map((radius) => (
+              <button
+                key={radius}
+                onClick={() => onChange({ ...currentValue, radius })}
+                className={cn(
+                  "radius-option",
+                  currentValue.radius === radius && "active"
+                )}
+              >
+                {radius} mi
+              </button>
+            ))}
+          </div>
+          
+          {/* Visual radius preview on mini map */}
+          <MiniMapPreview
+            lat={currentValue. lat}
+            lng={currentValue.lng}
+            radius={currentValue.radius}
+          />
+        </div>
+      )}
+
+      {/* Include remote option (for job searches) */}
+      {definition. useCaseId === 'job-search' && (
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={currentValue.includeRemote ?? false}
+            onChange={(e) => onChange({
+              ...currentValue,
+              includeRemote: e.target. checked
+            })}
+          />
+          Include remote positions
+        </label>
+      )}
+    </div>
+  );
+}
+
+// src/components/filters/types/TagsFilter. tsx
+
+export function TagsFilter({
+  definition,
+  value,
+  onChange,
+}: FilterComponentProps<string[]>) {
+  const config = definition.config;
+  const tags = value || [];
+  const [inputValue, setInputValue] = React.useState('');
+  const [showSuggestions, setShowSuggestions] = React.useState(false);
+
+  const filteredSuggestions = React.useMemo(() => {
+    if (!config.suggestions || !inputValue) return [];
+    return config.suggestions.filter(
+      (s) => 
+        s.toLowerCase().includes(inputValue.toLowerCase()) &&
+        !tags.includes(s)
+    );
+  }, [config.suggestions, inputValue, tags]);
+
+  const addTag = (tag: string) => {
+    const normalizedTag = tag.trim();
+    if (! normalizedTag || tags.includes(normalizedTag)) return;
+    if (config.maxTags && tags.length >= config.maxTags) return;
+    
+    onChange([...tags, normalizedTag]);
+    setInputValue('');
+  };
+
+  const removeTag = (tagToRemove: string) => {
+    onChange(tags.filter((t) => t !== tagToRemove));
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e. key === 'Enter' || e.key === ',') {
+      e.preventDefault();
+      addTag(inputValue);
+    } else if (e.key === 'Backspace' && ! inputValue && tags.length > 0) {
+      removeTag(tags[tags.length - 1]);
+    }
+  };
+
+  return (
+    <div className="tags-filter">
+      {/* Current tags */}
+      <div className="tags-container">
+        {tags.map((tag) => (
+          <span key={tag} className="tag">
+            {tag}
+            <button onClick={() => removeTag(tag)} className="tag-remove">
+              <XIcon size={12} />
+            </button>
+          </span>
+        ))}
+        
+        {/* Input for new tags */}
+        {(! config.maxTags || tags.length < config.maxTags) && (
+          <input
+            type="text"
+            value={inputValue}
+            onChange={(e) => {
+              setInputValue(e. target.value);
+              setShowSuggestions(true);
+            }}
+            onKeyDown={handleKeyDown}
+            onFocus={() => setShowSuggestions(true)}
+            onBlur={() => setTimeout(() => setShowSuggestions(false), 200)}
+            placeholder={tags.length === 0 ? definition.placeholder || 'Add.. .' : ''}
+            className="tag-input"
+          />
+        )}
+      </div>
+
+      {/* Suggestions */}
+      {showSuggestions && filteredSuggestions.length > 0 && (
+        <ul className="tag-suggestions">
+          {filteredSuggestions.slice(0, 8).map((suggestion) => (
+            <li
+              key={suggestion}
+              onClick={() => addTag(suggestion)}
+              className="suggestion-item"
+            >
+              <PlusIcon size={14} />
+              {suggestion}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {/* Quick suggestions from config */}
+      {tags.length === 0 && config.suggestions && (
+        <div className="quick-suggestions">
+          <span className="text-xs text-gray-500">Popular: </span>
+          {config.suggestions.slice(0, 5).map((s) => (
+            <button
+              key={s}
+              onClick={() => addTag(s)}
+              className="quick-suggestion"
+            >
+              {s}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Counter */}
+      {config.maxTags && (
+        <span className="tag-counter">
+          {tags. length} / {config.maxTags}
+        </span>
+      )}
+    </div>
+  );
+}
+
+// src/components/filters/types/DateRangeFilter.tsx
+
+interface DateRangeValue {
+  from?: string; // ISO date string
+  to?: string;
+  preset?: string;
+}
+
+export function DateRangeFilter({
+  definition,
+  value,
+  onChange,
+}: FilterComponentProps<DateRangeValue>) {
+  const config = definition.config;
+  const currentValue = value || {};
+
+  const handlePresetClick = (preset: { label: string; value: [any, any] }) => {
+    const [fromOffset, toOffset] = preset.value;
+    const now = new Date();
+    
+    let from: Date, to: Date;
+    
+    if (fromOffset === 'weekend') {
+      // Calculate next weekend
+      const dayOfWeek = now.getDay();
+      const daysUntilSaturday = (6 - dayOfWeek + 7) % 7 || 7;
+      from = addDays(now, daysUntilSaturday);
+      to = addDays(from, 1);
+    } else {
+      from = addDays(now, -fromOffset);
+      to = toOffset === 0 ? now : addDays(now, -toOffset);
+    }
+
+    onChange({
+      from: from.toISOString().split('T')[0],
+      to: to.toISOString().split('T')[0],
+      preset: preset.label,
+    });
+  };
+
+  return (
+    <div className="date-range-filter">
+      {/* Presets */}
+      {config.presets && (
+        <div className="date-presets">
+          {config.presets.map((preset) => (
+            <button
+              key={preset.label}
+              onClick={() => handlePresetClick(preset)}
+              className={cn(
+                "preset-button",
+                currentValue.preset === preset.label && "active"
+              )}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Custom date pickers */}
+      <div className="date-pickers">
+        <div className="date-picker-group">
+          <label>From</label>
+          <input
+            type="date"
+            value={currentValue.from || ''}
+            onChange={(e) => onChange({
+              ...currentValue,
+              from: e.target.value,
+              preset: undefined, // Clear preset when manually editing
+            })}
+            max={currentValue.to || undefined}
+          />
+        </div>
+        <span className="date-separator">→</span>
+        <div className="date-picker-group">
+          <label>To</label>
+          <input
+            type="date"
+            value={currentValue.to || ''}
+            onChange={(e) => onChange({
+              ...currentValue,
+              to: e.target.value,
+              preset: undefined,
+            })}
+            min={currentValue.from || undefined}
+          />
+        </div>
+      </div>
+
+      {/* Visual calendar for date range selection (optional enhancement) */}
+      <DateRangeCalendar
+        from={currentValue.from ?  new Date(currentValue.from) : undefined}
+        to={currentValue.to ? new Date(currentValue.to) : undefined}
+        onChange={(from, to) => onChange({
+          from: from?.toISOString().split('T')[0],
+          to: to?.toISOString().split('T')[0],
+          preset: undefined,
+        })}
+      />
+    </div>
+  );
+}
+
+// src/components/filters/types/MultiSelectFilter.tsx
+
+export function MultiSelectFilter({
+  definition,
+  value,
+  onChange,
+}: FilterComponentProps<string[]>) {
+  const config = definition.config;
+  const selected = value || [];
+
+  const toggleOption = (optionValue: string) => {
+    if (selected.includes(optionValue)) {
+      onChange(selected. filter((v) => v !== optionValue));
+    } else {
+      onChange([...selected, optionValue]);
+    }
+  };
+
+  const selectAll = () => {
+    onChange(config.options?. map((o) => o.value) || []);
+  };
+
+  const clearAll = () => {
+    onChange([]);
+  };
+
+  return (
+    <div className="multi-select-filter">
+      {/* Quick actions */}
+      <div className="multi-select-actions">
+        <button onClick={selectAll} className="action-btn">
+          Select All
+        </button>
+        <button onClick={clearAll} className="action-btn">
+          Clear
+        </button>
+      </div>
+
+      {/* Options grid */}
+      <div className="options-grid">
+        {config.options?.map((option) => (
+          <label
+            key={option.value}
+            className={cn(
+              "option-card",
+              selected.includes(option.value) && "selected"
+            )}
+          >
+            <input
+              type="checkbox"
+              checked={selected.includes(option.value)}
+              onChange={() => toggleOption(option.value)}
+              className="sr-only"
+            />
+            {option.icon && <span className="option-icon">{option.icon}</span>}
+            <span className="option-label">{option.label}</span>
+            {selected.includes(option.value) && (
+              <CheckIcon className="check-icon" />
+            )}
+          </label>
+        ))}
+      </div>
+
+      {/* Custom option input */}
+      {config.allowCustom && (
+        <CustomOptionInput
+          onAdd={(customValue) => {
+            if (! selected.includes(customValue)) {
+              onChange([...selected, customValue]);
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+}
+```
+
+### Filter State Management with Zustand
+
+```typescript
+// src/stores/filterStore.ts
+
+import { create } from 'zustand';
+import { persist } from 'zustand/middleware';
+
+interface FilterStore {
+  // Active use case
+  activeUseCaseId: string | null;
+  
+  // Filter values per use case (persisted)
+  filterValues: Record<string, Record<string, any>>;
+  
+  // UI state
+  expandedSections: Record<string, boolean>;
+  showFilterPanel: boolean;
+  
+  // Actions
+  setUseCase: (useCaseId: string) => void;
+  updateFilter: (filterId: string, value: any) => void;
+  clearFilter: (filterId: string) => void;
+  clearAllFilters: () => void;
+  toggleSection: (section: string) => void;
+  setShowFilterPanel: (show: boolean) => void;
+  
+  // Computed
+  getActiveFilters: () => Record<string, any>;
+  getActiveFilterCount: () => number;
+}
+
+export const useFilterStore = create<FilterStore>()(
+  persist(
+    (set, get) => ({
+      activeUseCaseId: null,
+      filterValues:  {},
+      expandedSections:  { basic: true },
+      showFilterPanel: true,
+
+      setUseCase: (useCaseId) => {
+        set({ activeUseCaseId:  useCaseId });
+        // Initialize filter values for this use case if not exists
+        if (!get().filterValues[useCaseId]) {
+          set((state) => ({
+            filterValues: {
+              ...state.filterValues,
+              [useCaseId]: getDefaultFilterValues(useCaseId),
+            },
+          }));
+        }
+      },
+
+      updateFilter: (filterId, value) => {
+        const useCaseId = get().activeUseCaseId;
+        if (! useCaseId) return;
+
+        set((state) => ({
+          filterValues: {
+            ...state.filterValues,
+            [useCaseId]: {
+              ...state. filterValues[useCaseId],
+              [filterId]: value,
+            },
+          },
+        }));
+      },
+
+      clearFilter: (filterId) => {
+        const useCaseId = get().activeUseCaseId;
+        if (!useCaseId) return;
+
+        set((state) => {
+          const newValues = { ... state.filterValues[useCaseId] };
+          delete newValues[filterId];
+          return {
+            filterValues: {
+              ...state.filterValues,
+              [useCaseId]: newValues,
+            },
+          };
+        });
+      },
+
+      clearAllFilters: () => {
+        const useCaseId = get().activeUseCaseId;
+        if (!useCaseId) return;
+
+        set((state) => ({
+          filterValues: {
+            ...state.filterValues,
+            [useCaseId]: {},
+          },
+        }));
+      },
+
+      toggleSection: (section) => {
+        set((state) => ({
+          expandedSections: {
+            ... state.expandedSections,
+            [section]: !state.expandedSections[section],
+          },
+        }));
+      },
+
+      setShowFilterPanel: (show) => set({ showFilterPanel: show }),
+
+      getActiveFilters: () => {
+        const { activeUseCaseId, filterValues } = get();
+        if (!activeUseCaseId) return {};
+        return filterValues[activeUseCaseId] || {};
+      },
+
+      getActiveFilterCount: () => {
+        const filters = get().getActiveFilters();
+        return Object.values(filters).filter((v) => 
+          v !== undefined && v !== null && v !== '' &&
+          !(Array.isArray(v) && v.length === 0)
+        ).length;
+      },
+    }),
+    {
+      name: 'filter-storage',
+      partialize: (state) => ({
+        filterValues: state.filterValues,
+        activeUseCaseId: state.activeUseCaseId,
+      }),
+    }
+  )
+);
+```

@@ -1,0 +1,448 @@
+# Architecture Deep Dive
+
+## Database Schema
+
+```sql
+-- ============================================
+-- CORE TABLES
+-- ============================================
+
+-- Stores all search results from any source
+CREATE TABLE search_results (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  
+  -- Source identification
+  use_case VARCHAR(50) NOT NULL,           -- 'jobs', 'events', 'reviews', 'housing'
+  source_name VARCHAR(100) NOT NULL,        -- 'linkedin', 'indeed', 'eventbrite'
+  source_id VARCHAR(255),                   -- Original ID from source
+  source_url TEXT NOT NULL,                 -- Direct link to original
+  
+  -- Content
+  title TEXT NOT NULL,
+  description TEXT,
+  content_hash VARCHAR(64) NOT NULL,        -- SHA-256 for deduplication
+  
+  -- Structured data (varies by use case)
+  raw_data JSONB NOT NULL,                  -- Original scraped data
+  normalized_data JSONB NOT NULL,           -- Standardized format
+  
+  -- Location (if applicable)
+  location_name VARCHAR(255),
+  location_lat DECIMAL(10, 8),
+  location_lng DECIMAL(11, 8),
+  location_geo GEOGRAPHY(POINT, 4326),      -- For PostGIS queries
+  
+  -- Temporal
+  source_published_at TIMESTAMP,            -- When source says it was posted
+  verified_published_at TIMESTAMP,          -- Our verified post date
+  first_seen_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  last_seen_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMP,                     -- For events, job postings
+  
+  -- Scoring
+  freshness_score FLOAT DEFAULT 1. 0,        -- Decays over time
+  relevance_score FLOAT DEFAULT 0.5,        -- Base relevance
+  quality_score FLOAT DEFAULT 0.5,          -- Source reliability
+  competition_score FLOAT,                  -- For jobs:  estimated applicants
+  
+  -- Status
+  is_active BOOLEAN DEFAULT TRUE,
+  is_duplicate_of UUID REFERENCES search_results(id),
+  
+  -- Indexes
+  created_at TIMESTAMP DEFAULT NOW(),
+  updated_at TIMESTAMP DEFAULT NOW()
+);
+
+-- Indexes for performance
+CREATE INDEX idx_results_use_case ON search_results(use_case);
+CREATE INDEX idx_results_source ON search_results(source_name);
+CREATE INDEX idx_results_hash ON search_results(content_hash);
+CREATE INDEX idx_results_location ON search_results USING GIST(location_geo);
+CREATE INDEX idx_results_published ON search_results(source_published_at DESC);
+CREATE INDEX idx_results_active ON search_results(is_active) WHERE is_active = TRUE;
+CREATE INDEX idx_results_normalized ON search_results USING GIN(normalized_data);
+
+-- Full-text search
+ALTER TABLE search_results ADD COLUMN search_vector tsvector;
+CREATE INDEX idx_results_fts ON search_results USING GIN(search_vector);
+
+-- ============================================
+-- USER TABLES
+-- ============================================
+
+CREATE TABLE users (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  email VARCHAR(255) UNIQUE,
+  preferences JSONB DEFAULT '{}',
+  created_at TIMESTAMP DEFAULT NOW()
+);
+
+-- Saved searches with full filter configuration
+CREATE TABLE saved_searches (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id),
+  
+  name VARCHAR(255) NOT NULL,
+  use_case VARCHAR(50) NOT NULL,
+  filters JSONB NOT NULL,                   -- Complete filter state
+  
+  -- Alerting
+  alert_enabled BOOLEAN DEFAULT FALSE,
+  alert_frequency VARCHAR(20),              -- 'realtime', 'hourly', 'daily'
+  alert_channel VARCHAR(20),                -- 'email', 'push', 'webhook'
+  last_alert_at TIMESTAMP,
+  
+  -- Stats
+  last_run_at TIMESTAMP,
+  last_result_count INTEGER,
+  
+  created_at TIMESTAMP DEFAULT NOW(),
+  updated_at TIMESTAMP DEFAULT NOW()
+);
+
+-- User interactions for learning preferences
+CREATE TABLE user_interactions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id),
+  result_id UUID REFERENCES search_results(id),
+  
+  interaction_type VARCHAR(20) NOT NULL,    -- 'view', 'click', 'save', 'hide', 'apply'
+  metadata JSONB,                           -- Additional context
+  
+  created_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX idx_interactions_user ON user_interactions(user_id);
+CREATE INDEX idx_interactions_result ON user_interactions(result_id);
+CREATE INDEX idx_interactions_type ON user_interactions(interaction_type);
+
+-- ============================================
+-- ANALYTICS TABLES
+-- ============================================
+
+-- Pre-computed statistics for dashboards
+CREATE TABLE analytics_snapshots (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  
+  use_case VARCHAR(50) NOT NULL,
+  snapshot_type VARCHAR(50) NOT NULL,       -- 'salary_distribution', 'posting_velocity', etc.
+  filters_hash VARCHAR(64),                 -- Hash of filters used (for caching)
+  
+  data JSONB NOT NULL,                      -- The computed statistics
+  
+  computed_at TIMESTAMP DEFAULT NOW(),
+  expires_at TIMESTAMP
+);
+
+CREATE INDEX idx_analytics_lookup ON analytics_snapshots(use_case, snapshot_type, filters_hash);
+
+-- Tracking source health and reliability
+CREATE TABLE source_health (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  source_name VARCHAR(100) NOT NULL,
+  
+  last_successful_scrape TIMESTAMP,
+  last_failed_scrape TIMESTAMP,
+  failure_count INTEGER DEFAULT 0,
+  avg_response_time_ms INTEGER,
+  results_per_scrape_avg FLOAT,
+  
+  is_healthy BOOLEAN DEFAULT TRUE,
+  
+  updated_at TIMESTAMP DEFAULT NOW()
+);
+
+-- ============================================
+-- CONVERSATION TABLES (for agent)
+-- ============================================
+
+CREATE TABLE conversations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id),
+  
+  use_case VARCHAR(50),
+  current_filters JSONB,
+  
+  created_at TIMESTAMP DEFAULT NOW(),
+  updated_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE conversation_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  conversation_id UUID REFERENCES conversations(id),
+  
+  role VARCHAR(20) NOT NULL,                -- 'user', 'assistant', 'system'
+  content TEXT NOT NULL,
+  
+  -- For assistant messages
+  actions_taken JSONB,                      -- What the agent did
+  
+  created_at TIMESTAMP DEFAULT NOW()
+);
+```
+
+---
+
+## API Design
+
+### REST/tRPC Endpoints
+
+```typescript
+// ============================================
+// SEARCH API
+// ============================================
+
+// Execute a search with filters
+POST /api/search
+Request: {
+  useCaseId: string;
+  filters: Record<string, any>;
+  pagination:  { page: number; limit: number };
+  sort: { field: string; direction: 'asc' | 'desc' };
+}
+Response: {
+  results: SearchResult[];
+  totalCount: number;
+  analytics: {
+    summary: string;
+    insights:  Insight[];
+    distributions: Record<string, Distribution>;
+  };
+  searchId: string;  // For saving/referencing
+}
+
+// Get filter schema for a use case
+GET /api/schemas/: useCaseId
+Response: FilterSchema
+
+// Get all available use cases
+GET /api/schemas
+Response: { useCases: UseCaseSummary[] }
+
+// ============================================
+// AGENT API
+// ============================================
+
+// Send message to agent
+POST /api/agent/message
+Request: {
+  conversationId?:  string;  // Omit for new conversation
+  message: string;
+  currentContext:  {
+    useCaseId: string | null;
+    filters: Record<string, any>;
+  };
+}
+Response: {
+  conversationId: string;
+  message: string;
+  actions: AgentAction[];
+  suggestedFollowUps: string[];
+}
+
+// Get conversation history
+GET /api/agent/conversations/: id
+Response: {
+  id: string;
+  messages: ConversationMessage[];
+  currentFilters: Record<string, any>;
+}
+
+// ============================================
+// SAVED SEARCHES API
+// ============================================
+
+// Save current search
+POST /api/saved-searches
+Request: {
+  name: string;
+  useCaseId: string;
+  filters:  Record<string, any>;
+  alertConfig?:  AlertConfig;
+}
+Response: SavedSearch
+
+// Get user's saved searches
+GET /api/saved-searches
+Response: { searches: SavedSearch[] }
+
+// Run a saved search
+POST /api/saved-searches/:id/run
+Response: SearchResponse
+
+// Update alert settings
+PATCH /api/saved-searches/: id/alerts
+Request: AlertConfig
+Response: SavedSearch
+
+// ============================================
+// ANALYTICS API
+// ============================================
+
+// Get analytics for current results
+POST /api/analytics/compute
+Request: {
+  useCaseId: string;
+  filters: Record<string, any>;
+  metrics: string[];  // Which analytics to compute
+}
+Response: {
+  metrics: Record<string, AnalyticsMetric>;
+  computedAt: string;
+}
+
+// Get pre-computed market insights
+GET /api/analytics/insights/: useCaseId
+Response: {
+  insights: MarketInsight[];
+  trends:  Trend[];
+}
+
+// ============================================
+// USER API
+// ============================================
+
+// Get/update user preferences
+GET /api/user/preferences
+PATCH /api/user/preferences
+Request: UserPreferences
+Response: UserPreferences
+
+// Get user's interaction history
+GET /api/user/history
+Response: { interactions: UserInteraction[] }
+```
+
+---
+
+## Data Flow:  Search Execution
+
+```
+User clicks "Search" or Agent triggers search
+                    │
+                    ▼
+┌───────────────────────────────────────────────────────────────┐
+│                    SEARCH ORCHESTRATOR                         │
+│                                                                │
+│  1. Validate and normalize filters                            │
+│  2. Check cache for recent identical search                   │
+│  3. Build source-specific queries                             │
+│  4. Dispatch to relevant adapters in parallel                 │
+└───────────────────────────────────────────────────────────────┘
+                    │
+        ┌───────────┼───────────┐
+        ▼           ▼           ▼
+   ┌─────────┐ ┌─────────┐ ┌─────────┐
+   │ Indeed  │ │LinkedIn │ │ Direct  │  ...  more adapters
+   │ Adapter │ │ Adapter │ │ Scraper │
+   └────┬────┘ └────┬────┘ └────┬────┘
+        │           │           │
+        └───────────┼───────────┘
+                    │
+                    ▼
+┌───────────────────────────────────────────────────────────────┐
+│                    RESULT PROCESSOR                            │
+│                                                                │
+│  1. Normalize all results to common schema                    │
+│  2. Generate content hashes                                   │
+│  3. Deduplicate (same job on multiple boards)                │
+│  4. Verify freshness (check actual post dates)               │
+│  5. Enrich data (company info, ratings, etc.)                │
+│  6. Score results (freshness, relevance, competition)        │
+└───────────────────────────────────────────────────────────────┘
+                    │
+                    ▼
+┌───────────────────────────────────────────────────────────────┐
+│                    ANALYTICS ENGINE                            │
+│                                                                │
+│  1. Compute aggregate statistics                              │
+│  2. Generate distributions (salary, location, etc.)          │
+│  3. Identify insights and patterns                           │
+│  4. Generate recommendations                                  │
+└───────────────────────────────────────────────────────────────┘
+                    │
+                    ▼
+┌───────────────────────────────────────────────────────────────┐
+│                    RESPONSE BUILDER                            │
+│                                                                │
+│  1. Apply final sorting                                       │
+│  2. Paginate results                                         │
+│  3. Format for frontend                                      │
+│  4. Cache response                                           │
+└───────────────────────────────────────────────────────────────┘
+                    │
+                    ▼
+              Return to Frontend
+```
+
+---
+
+## Scraper Adapter Pattern
+
+```typescript
+// Base adapter interface
+interface DataSourceAdapter {
+  name: string;
+  useCases: string[];  // Which use cases this adapter supports
+  
+  // Health checking
+  isHealthy(): Promise<boolean>;
+  
+  // Search
+  search(query: NormalizedQuery): Promise<RawResult[]>;
+  
+  // Rate limiting
+  getRateLimit(): RateLimitConfig;
+  
+  // Transform to common format
+  normalize(raw: RawResult): NormalizedResult;
+}
+
+// Example:  Indeed Adapter
+class IndeedAdapter implements DataSourceAdapter {
+  name = 'indeed';
+  useCases = ['jobs'];
+  
+  private rateLimiter: RateLimiter;
+  private scraper: PlaywrightScraper;
+  
+  async search(query: NormalizedQuery): Promise<RawResult[]> {
+    await this.rateLimiter.acquire();
+    
+    const url = this.buildSearchUrl(query);
+    const page = await this.scraper.navigate(url);
+    
+    // Extract job listings
+    const listings = await page.$$eval('.job_seen_beacon', (elements) => {
+      return elements. map(el => ({
+        title: el.querySelector('. jobTitle')?.textContent,
+        company: el.querySelector('. companyName')?.textContent,
+        location: el.querySelector('. companyLocation')?.textContent,
+        salary: el.querySelector('. salary-snippet')?.textContent,
+        posted: el.querySelector('.date')?.textContent,
+        url: el.querySelector('a')?.href,
+        // ...  more fields
+      }));
+    });
+    
+    return listings;
+  }
+  
+  normalize(raw: RawResult): NormalizedResult {
+    return {
+      title: raw.title,
+      description: raw.description,
+      company: {
+        name: raw.company,
+        // Enrich with additional data
+      },
+      location: this.parseLocation(raw.location),
+      salary: this.parseSalary(raw.salary),
+      postedAt: this.parseRelativeDate(raw.posted),
+      url: raw.url,
+      source: this.name,
+    };
+  }
+}
+```
